@@ -1,144 +1,126 @@
+/**
+ * 图像鉴伪核心服务 API 通信层
+ */
 import axios from 'axios'
-import { useMock, mockDelay } from './mock'
 
-const api = axios.create({
-  baseURL: '/api',
-  timeout: 30000
+const apiClient = axios.create({
+  baseURL: 'http://127.0.0.1:7000/api/v1', // 确保指向 7000
+  timeout: 10000
 })
 
-// 响应拦截器
-api.interceptors.response.use(
-  response => response.data,
-  error => {
-    console.error('API Error:', error)
-    return Promise.reject(error)
+export async function submitDetectionTask(files) {
+  const formData = new FormData()
+  files.forEach(file => formData.append('files', file))
+  
+  const response = await apiClient.post('/detection/async-batch', formData)
+  // 核心：强制修正后端可能传错的 8000 端口为 7000
+  const fixedWsUrl = response.data.websocket_url.replace(':8000', ':7000')
+  return {
+    taskId: response.data.task_id,
+    websocketUrl: fixedWsUrl
   }
-)
+}
 
-// 是否使用 Mock 数据（在后端接口未完成时设为 true）
-const USE_MOCK = true
+export async function getTaskResult(taskId) {
+  // 防御性拦截
+  if (!taskId || taskId === 'undefined') {
+    return Promise.reject('Invalid Task ID')
+  }
+  const response = await apiClient.get(`/detection/result/${taskId}`)
+  return response.data
+}
 
 /**
- * 上传图片
+ * 建立 WebSocket 状态推流隧道
  */
-export async function uploadImage(file) {
-  if (USE_MOCK) {
-    return useMock.uploadImage(file)
+export function createDetectionWebSocket(url, handlers) {
+  const ws = new WebSocket(url)
+  
+  ws.onmessage = (event) => {
+    const data = JSON.parse(event.data)
+    if (data.event === 'progress' && handlers.onProgress) {
+      handlers.onProgress(data)
+    } else if (data.event === 'completed' && handlers.onCompleted) {
+      handlers.onCompleted(data)
+    }
   }
   
-  const formData = new FormData()
-  formData.append('file', file)
-  return api.post('/detection/upload', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
-  })
-}
-
-/**
- * 获取任务状态（轮询用）
- */
-export async function getTaskStatus(taskId) {
-  if (USE_MOCK) {
-    return useMock.getTaskStatus(taskId)
+  ws.onerror = (error) => {
+    if (handlers.onError) handlers.onError(error)
   }
-  return api.get(`/detection/status/${taskId}`)
+  
+  return ws
 }
 
-/**
- * 获取检测结果
- */
-export async function getTaskResult(taskId) {
-  if (USE_MOCK) {
-    return useMock.getTaskResult(taskId)
-  }
-  return api.get(`/detection/result/${taskId}`)
-}
-
-/**
- * 获取最近检测记录
- */
 export async function getRecentRecords() {
-  if (USE_MOCK) {
-    return useMock.getRecentRecords()
-  }
-  return api.get('/detection/recent')
+  return [] // 桩函数，防腐隔离
 }
 
-/**
- * 获取记录列表
- */
-export async function getRecordList(params) {
-  if (USE_MOCK) {
-    return useMock.getRecordList(params)
-  }
-  return api.get('/detection/list', { params })
-}
 
 /**
- * 删除记录
+ * ===================================================================
+ * 遗留路由保护桩 (Legacy Route Stubs)
+ * 作用：防止 ResultPage, AdminPage 等其他视图组件因找不到 import 而白屏崩溃。
+ * 后续待后端对应的 GET 接口开发完毕后，可逐步替换为真实的 axios 请求。
+ * ===================================================================
  */
-export async function deleteRecordById(taskId) {
-  if (USE_MOCK) {
-    return useMock.deleteRecord(taskId)
+
+export async function getTaskResult(taskId) {
+  // 物理拦截
+  if (!taskId || taskId === 'undefined') {
+    return Promise.reject(new Error('Task ID is required'));
   }
-  return api.delete(`/detection/${taskId}`)
+  
+  try {
+    const response = await apiClient.get(`/detection/result/${taskId}`);
+
+    // 优先使用后端返回的物理落盘路径
+    // 如果 response.originalImage 是空的，则说明后端落盘失败或路径配置不对
+    return {
+      ...response,
+      originalImage: response.originalImage || '', 
+      resultImage: response.resultImage || '',
+      boxes: response.boxes || []
+    }
+  } catch (error) {
+    console.error(`❌ 获取任务结果失败: ${taskId}`, error);
+    return { taskId, status: 'failed', boxes: [] }
+  }
 }
 
-/**
- * 获取统计数据
- */
-export async function getStats() {
-  if (USE_MOCK) {
-    return useMock.getStats()
-  }
-  return api.get('/detection/stats')
+
+export async function getTaskStatus(taskId) { 
+  return { status: 'completed' } 
 }
 
-/**
- * 获取操作人列表
- */
-export async function getOperators() {
-  if (USE_MOCK) {
-    return useMock.getOperators()
-  }
-  return api.get('/detection/operators')
+export async function getRecordList(params) { 
+  return { total: 0, list: [] } 
 }
 
-/**
- * 获取待复核列表
- */
-export async function getReviewList(params) {
-  if (USE_MOCK) {
-    return useMock.getReviewList(params)
-  }
-  return api.get('/review/list', { params })
+export async function deleteRecordById(taskId) { 
+  return true 
 }
 
-/**
- * 提交复核结果
- */
-export async function submitReviewResult(taskId, data) {
-  if (USE_MOCK) {
-    return useMock.submitReviewResult(taskId, data)
-  }
-  return api.post(`/review/${taskId}`, data)
+export async function getStats() { 
+  return { total: 0, tampered: 0, clean: 0 } 
 }
 
-/**
- * 获取抽样记录
- */
-export async function getSampledRecords(rate) {
-  if (USE_MOCK) {
-    return useMock.getSampledRecords(rate)
-  }
-  return api.get('/detection/sampling', { params: { rate } })
+export async function getOperators() { 
+  return [] 
 }
 
-/**
- * 保存样本标注
- */
-export async function saveSampleLabelApi(taskId, label) {
-  if (USE_MOCK) {
-    return useMock.saveSampleLabel(taskId, label)
-  }
-  return api.post(`/detection/sampling/${taskId}/label`, { label })
+export async function getReviewList(params) { 
+  return { total: 0, list: [] } 
+}
+
+export async function submitReviewResult(taskId, data) { 
+  return true 
+}
+
+export async function getSampledRecords(rate) { 
+  return [] 
+}
+
+export async function saveSampleLabelApi(taskId, label) { 
+  return true 
 }

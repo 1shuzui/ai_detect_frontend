@@ -4,15 +4,14 @@
       <template #title>
         <div class="card-title">
           <UploadOutlined class="title-icon" />
-          <span>上传图片进行检测</span>
+          <span>上传图片进行智能检测</span>
         </div>
       </template>
       
       <p class="description">
-        支持 JPG、PNG、BMP 格式图片，单张图片最大 10MB，可同时上传多张图片进行批量检测。
+        支持 JPG、PNG、BMP 格式图片，单张图片最大 10MB，可同时上传多张图片进行批量盲测。
       </p>
       
-      <!-- 上传区域 -->
       <a-upload-dragger
         v-model:file-list="fileList"
         name="file"
@@ -27,7 +26,7 @@
             <InboxOutlined />
           </p>
           <p class="upload-text">点击或拖拽图片到此区域上传</p>
-          <p class="upload-hint">支持 JPG、PNG、BMP 格式，可批量上传</p>
+          <p class="upload-hint">自动识别篡改区域，支持批量高并发检测</p>
         </div>
         
         <div v-else class="upload-placeholder upload-more">
@@ -36,10 +35,9 @@
         </div>
       </a-upload-dragger>
       
-      <!-- 已选文件列表 -->
       <div v-if="selectedFiles.length > 0" class="file-list">
         <div class="file-list-header">
-          <span>已选择 {{ selectedFiles.length }} 张图片</span>
+          <span>已挂载 {{ selectedFiles.length }} 张待测图片</span>
           <a-button type="link" danger size="small" @click="clearAllFiles">
             <DeleteOutlined /> 清空全部
           </a-button>
@@ -78,14 +76,13 @@
           @click="handleUpload"
         >
           <template #icon><CloudUploadOutlined /></template>
-          {{ selectedFiles.length > 1 ? `批量检测 (${selectedFiles.length}张)` : '开始检测' }}
+          {{ selectedFiles.length > 1 ? `启动批量检测 (${selectedFiles.length}张)` : '启动智能检测' }}
         </a-button>
       </div>
     </a-card>
     
-    <!-- 最近检测记录 -->
-    <a-card class="recent-card" title="最近检测">
-      <a-empty v-if="recentRecords.length === 0" description="暂无检测记录" />
+    <a-card class="recent-card" title="最近检测流水">
+      <a-empty v-if="recentRecords.length === 0" description="暂无历史检测记录" />
       <a-list v-else :data-source="recentRecords" size="small">
         <template #renderItem="{ item }">
           <a-list-item>
@@ -110,10 +107,9 @@
       </a-list>
     </a-card>
     
-    <!-- 批量上传进度弹窗 -->
     <a-modal
       v-model:open="batchModalVisible"
-      title="批量检测进度"
+      title="AI 引擎推理进度 (WebSocket 通信中)"
       :footer="null"
       :closable="!uploading"
       :maskClosable="false"
@@ -122,24 +118,27 @@
         <a-progress 
           :percent="Math.round((uploadedCount / selectedFiles.length) * 100)" 
           :status="uploading ? 'active' : 'success'"
+          stroke-color="#1890ff"
         />
         <p class="batch-status">
-          已上传 {{ uploadedCount }} / {{ selectedFiles.length }} 张图片
+          已完成 {{ uploadedCount }} / {{ selectedFiles.length }} 帧推理
         </p>
+        
         <a-list :data-source="uploadResults" size="small" class="batch-results">
           <template #renderItem="{ item }">
             <a-list-item>
               <span>{{ item.fileName }}</span>
               <template #actions>
-                <a-tag v-if="item.success" color="success">成功</a-tag>
-                <a-tag v-else color="error">失败</a-tag>
+                <a-tag v-if="item.success" color="success">探测到 {{ item.regions }} 个特征区</a-tag>
+                <a-tag v-else color="error">识别阻断</a-tag>
               </template>
             </a-list-item>
           </template>
         </a-list>
+        
         <div v-if="!uploading && uploadResults.length > 0" class="batch-actions">
           <a-button type="primary" @click="viewBatchResults">
-            查看检测结果
+            进入可视分析面板
           </a-button>
         </div>
       </div>
@@ -159,46 +158,40 @@ import {
   CloseOutlined,
   CloudUploadOutlined
 } from '@ant-design/icons-vue'
-import { uploadImage, getRecentRecords } from '@/api/detection'
+
+// 引入重构后的防腐层 API
+import { submitDetectionTask, createDetectionWebSocket, getRecentRecords } from '@/api/detection'
 
 const router = useRouter()
 
+// ===== 视图状态机 =====
 const fileList = ref([])
 const selectedFiles = ref([])
 const uploading = ref(false)
 const recentRecords = ref([])
-
-// 批量上传状态
 const batchModalVisible = ref(false)
 const uploadedCount = ref(0)
 const uploadResults = ref([])
 
-// 支持的格式
 const SUPPORTED_TYPES = ['image/jpeg', 'image/png', 'image/bmp', 'image/webp']
 
-// 上传前校验
+// ===== 资源调度方法 =====
+
 const beforeUpload = (file) => {
-  // 检查格式
   if (!SUPPORTED_TYPES.includes(file.type)) {
-    message.error(`${file.name} 格式不支持，已自动过滤`)
+    message.error(`${file.name} 格式非法，已拦截`)
+    return false
+  }
+  if (file.size / 1024 / 1024 > 10) {
+    message.error(`${file.name} 尺寸超限，已拦截`)
+    return false
+  }
+  const isDuplicate = selectedFiles.value.some(f => f.name === file.name && f.size === file.size)
+  if (isDuplicate) {
+    message.warning(`阻止重复挂载：${file.name}`)
     return false
   }
   
-  // 检查大小
-  const isLt10M = file.size / 1024 / 1024 < 10
-  if (!isLt10M) {
-    message.error(`${file.name} 超过10MB限制，已自动过滤`)
-    return false
-  }
-  
-  // 检查是否已存在
-  const exists = selectedFiles.value.some(f => f.name === file.name && f.size === file.size)
-  if (exists) {
-    message.warning(`${file.name} 已在列表中`)
-    return false
-  }
-  
-  // 添加到列表
   selectedFiles.value.push({
     uid: file.uid || Date.now() + Math.random(),
     file: file,
@@ -207,136 +200,138 @@ const beforeUpload = (file) => {
     preview: URL.createObjectURL(file)
   })
   
-  return false // 阻止自动上传
+  return false // 阻断默认直传，交由系统统一调度
 }
 
-// 移除单个文件
 const removeFile = (index) => {
-  const file = selectedFiles.value[index]
-  URL.revokeObjectURL(file.preview)
+  URL.revokeObjectURL(selectedFiles.value[index].preview)
   selectedFiles.value.splice(index, 1)
 }
 
-// 清空全部文件
 const clearAllFiles = () => {
   selectedFiles.value.forEach(f => URL.revokeObjectURL(f.preview))
   selectedFiles.value = []
   fileList.value = []
 }
 
-// 格式化文件大小
 const formatFileSize = (bytes) => {
   if (bytes < 1024) return bytes + ' B'
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
   return (bytes / 1024 / 1024).toFixed(1) + ' MB'
 }
 
-// 处理上传
+// ===== 核心业务编排：异步任务与 WebSocket 隧道 =====
+
+// 1. 在状态机中新增一个当前任务 ID 的持久化追踪器
+const currentTaskId = ref(null) 
+
+// 2. 修改 handleUpload 函数
 const handleUpload = async () => {
   if (selectedFiles.value.length === 0) return
   
-  // 单张直接跳转
-  if (selectedFiles.value.length === 1) {
-    uploading.value = true
-    try {
-      const result = await uploadImage(selectedFiles.value[0].file)
-      message.success('上传成功，正在检测中...')
-      router.push(`/result/${result.taskId}`)
-    } catch (error) {
-      message.error('上传失败：' + (error.message || '未知错误'))
-    } finally {
-      uploading.value = false
-    }
-    return
-  }
-  
-  // 批量上传
   uploading.value = true
   batchModalVisible.value = true
   uploadedCount.value = 0
   uploadResults.value = []
   
-  for (const item of selectedFiles.value) {
-    try {
-      const result = await uploadImage(item.file)
-      uploadResults.value.push({
-        fileName: item.name,
-        taskId: result.taskId,
-        success: true
-      })
-    } catch (error) {
-      uploadResults.value.push({
-        fileName: item.name,
-        success: false,
-        error: error.message
-      })
-    }
-    uploadedCount.value++
-  }
+  const rawFiles = selectedFiles.value.map(item => item.file)
   
-  uploading.value = false
-  message.success(`批量上传完成，成功 ${uploadResults.value.filter(r => r.success).length} 张`)
+  try {
+    // 关键：在这一步就拿到 taskId，并立即存入 currentTaskId
+    const taskInfo = await submitDetectionTask(rawFiles)
+    currentTaskId.value = taskInfo.taskId 
+    
+    console.log("🚀 任务下发成功，ID 已锁定:", currentTaskId.value)
+
+    createDetectionWebSocket(taskInfo.websocketUrl, {
+      onProgress: (payload) => {
+        const [current] = payload.progress.split('/')
+        uploadedCount.value = parseInt(current, 10)
+        
+        uploadResults.value.push({
+          fileName: payload.latest_result.filename,
+          // 这里的 taskId 统一使用我们刚刚锁定的 ID
+          taskId: currentTaskId.value, 
+          success: payload.latest_result.status === 'success',
+          regions: payload.latest_result.regions_checked || 0,
+          error: payload.latest_result.message
+        })
+      },
+      onCompleted: () => {
+        uploading.value = false
+        message.success('AI 视觉核验流水线执行完毕')
+      },
+      onError: () => {
+        uploading.value = false
+        message.error('流媒体隧道断开，请检查网络状态')
+      }
+    })
+  } catch (error) {
+    uploading.value = false
+    message.error('任务下发失败')
+  }
+}
+try {
+    const taskInfo = await submitDetectionTask(rawFiles)
+    // 关键：立即锁死 ID，不要等 WebSocket
+    currentTaskId.value = taskInfo.taskId
+    
+    createDetectionWebSocket(taskInfo.websocketUrl, {
+      onCompleted: () => {
+        message.success('检测完成')
+      }
+    })
+  } catch (e) {
+    message.error('上传失败')
+  }
 }
 
-// 查看批量结果
+const viewBatchResults = () => {
+  if (currentTaskId.value) {
+    router.push(`/result/${currentTaskId.value}`)
+  } else {
+    message.warning('任务尚未初始化')
+  }
+}
+
+// ===== 页面路由与生命周期 =====
+
+// 3. 修改跳转函数，增加防错判断
 const viewBatchResults = () => {
   batchModalVisible.value = false
-  // 如果有成功的，跳转到第一个结果；否则跳转到管理页
-  const firstSuccess = uploadResults.value.find(r => r.success)
-  if (firstSuccess) {
-    router.push(`/result/${firstSuccess.taskId}`)
+  if (currentTaskId.value && currentTaskId.value !== 'undefined') {
+    router.push(`/result/${currentTaskId.value}`)
   } else {
-    router.push('/admin')
+    message.error('致命错误：未获取到有效的任务 ID，无法查看结果')
+    console.error("Current Task ID is missing:", currentTaskId.value)
   }
-  clearAllFiles()
 }
 
-// 格式化时间
-const formatTime = (timestamp) => {
-  const date = new Date(timestamp)
-  return date.toLocaleString('zh-CN')
-}
+const formatTime = (timestamp) => new Date(timestamp).toLocaleString('zh-CN')
 
-// 获取状态颜色
 const getStatusColor = (status) => {
-  const colors = {
-    pending: 'default',
-    uploading: 'processing',
-    detecting: 'processing',
-    completed: 'success',
-    failed: 'error'
-  }
-  return colors[status] || 'default'
+  const map = { pending: 'default', uploading: 'processing', detecting: 'processing', completed: 'success', failed: 'error' }
+  return map[status] || 'default'
 }
 
-// 获取状态文字
 const getStatusText = (status) => {
-  const texts = {
-    pending: '待处理',
-    uploading: '上传中',
-    detecting: '检测中',
-    completed: '已完成',
-    failed: '失败'
-  }
-  return texts[status] || status
+  const map = { pending: '队列中', uploading: '注入中', detecting: '推理中', completed: '核验通过', failed: '阻断' }
+  return map[status] || status
 }
 
-// 查看结果
-const viewResult = (taskId) => {
-  router.push(`/result/${taskId}`)
-}
+const viewResult = (taskId) => router.push(`/result/${taskId}`)
 
-// 获取最近记录
 onMounted(async () => {
   try {
     recentRecords.value = await getRecentRecords()
   } catch (error) {
-    console.error('获取最近记录失败', error)
+    console.warn('历史流水挂载失败', error)
   }
 })
 </script>
 
 <style scoped>
+/* 保持原有的企业级响应式布局样式 */
 .upload-page {
   display: grid;
   grid-template-columns: 2fr 1fr;
@@ -360,11 +355,11 @@ onMounted(async () => {
 }
 
 .title-icon {
-  color: var(--primary-color);
+  color: var(--primary-color, #1890ff);
 }
 
 .description {
-  color: var(--text-secondary);
+  color: var(--text-secondary, rgba(0,0,0,0.45));
   margin-bottom: 20px;
 }
 
@@ -382,7 +377,7 @@ onMounted(async () => {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  color: var(--primary-color);
+  color: var(--primary-color, #1890ff);
 }
 
 .add-icon {
@@ -391,21 +386,20 @@ onMounted(async () => {
 
 .upload-icon {
   font-size: 48px;
-  color: var(--primary-color);
+  color: var(--primary-color, #1890ff);
   margin-bottom: 16px;
 }
 
 .upload-text {
   font-size: 16px;
-  color: var(--text-color);
+  color: var(--text-color, rgba(0,0,0,0.85));
 }
 
 .upload-hint {
   font-size: 14px;
-  color: var(--text-secondary);
+  color: var(--text-secondary, rgba(0,0,0,0.45));
 }
 
-/* 文件列表 */
 .file-list {
   margin-bottom: 16px;
 }
@@ -433,7 +427,7 @@ onMounted(async () => {
 }
 
 .file-item:hover {
-  border-color: var(--primary-color);
+  border-color: var(--primary-color, #1890ff);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
 }
 
@@ -493,14 +487,14 @@ onMounted(async () => {
   height: fit-content;
 }
 
-/* 批量上传弹窗 */
 .batch-progress {
   text-align: center;
 }
 
 .batch-status {
   margin: 16px 0;
-  color: var(--text-secondary);
+  color: var(--text-secondary, rgba(0,0,0,0.45));
+  font-weight: bold;
 }
 
 .batch-results {
@@ -508,6 +502,8 @@ onMounted(async () => {
   overflow-y: auto;
   margin: 16px 0;
   text-align: left;
+  border: 1px solid #f0f0f0;
+  border-radius: 4px;
 }
 
 .batch-actions {
